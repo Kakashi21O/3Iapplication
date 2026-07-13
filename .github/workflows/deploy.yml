@@ -1,0 +1,104 @@
+name: Build and Deploy
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  FRONTEND_IMAGE: frontend
+  BACKEND_IMAGE: backend
+  TAG: latest
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Convert GitHub owner to lowercase
+        run: |
+          echo "OWNER_LC=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+
+      - name: Login to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io \
+            -u "${{ github.actor }}" \
+            --password-stdin
+
+      - name: Build Frontend
+        run: |
+          docker build \
+            -t $REGISTRY/$OWNER_LC/$FRONTEND_IMAGE:$TAG \
+            ./frontend
+
+      - name: Build Backend
+        run: |
+          docker build \
+            -t $REGISTRY/$OWNER_LC/$BACKEND_IMAGE:$TAG \
+            ./backend
+
+      - name: Push Images
+        run: |
+          docker push $REGISTRY/$OWNER_LC/$FRONTEND_IMAGE:$TAG
+          docker push $REGISTRY/$OWNER_LC/$BACKEND_IMAGE:$TAG
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Convert GitHub owner to lowercase
+        run: |
+          echo "OWNER_LC=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+
+      - name: Deploy to EC2
+        uses: appleboy/ssh-action@v1.0.3
+
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+
+          script: |
+
+            OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+
+            echo "${{ secrets.GITHUB_TOKEN }}" | sudo docker login ghcr.io \
+              -u "${{ github.actor }}" \
+              --password-stdin
+
+            sudo docker network create app-network || true
+
+            sudo docker pull ghcr.io/$OWNER/frontend:latest
+            sudo docker pull ghcr.io/$OWNER/backend:latest
+
+            sudo docker rm -f frontend || true
+            sudo docker rm -f backend || true
+
+            sudo docker run -d \
+              --name backend \
+              --network app-network \
+              --restart unless-stopped \
+              -p 8080:8080 \
+              ghcr.io/$OWNER/backend:latest
+
+            sudo docker run -d \
+              --name frontend \
+              --network app-network \
+              --restart unless-stopped \
+              -p 80:80 \
+              ghcr.io/$OWNER/frontend:latest
+
+            echo "Running containers:"
+            sudo docker ps
+
+            echo "Docker Images:"
+            sudo docker images
